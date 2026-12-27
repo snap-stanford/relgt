@@ -1,6 +1,7 @@
 import random
 import os
 import time
+from bisect import bisect_right
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 from typing import List, Optional, Tuple, Dict
@@ -134,6 +135,41 @@ def gather_1_and_2_hop_with_seed_time(
 
     return neighbors_with_time
 
+def _fallback_index(data):
+    """Index nodes by time once, retaining their original type-local IDs."""
+    groups = []
+    for nt in data.node_types:
+        if hasattr(data[nt], "time"):
+            times = data[nt].time.cpu().numpy()
+            order = np.argsort(times, kind="stable")
+            groups.append((nt, times[order], order))
+        else:
+            groups.append((nt, None, range(data[nt].num_nodes)))
+    return groups
+
+
+def _sample_fallback(groups, seed_time, count):
+    # Draw uniformly over visible nodes, not over types. Each type contributes
+    # a prefix of its time-sorted IDs, including nodes exactly at seed_time.
+    ends = []
+    total = 0
+    for _, times, ids in groups:
+        total += len(ids) if times is None else int(times.searchsorted(seed_time, side="right"))
+        ends.append(total)
+    if not total:
+        raise ValueError("No fallback nodes are visible at the seed time")
+
+    if count <= total:
+        draws = random.sample(range(total), count)
+    else:
+        draws = random.choices(range(total), k=count)
+    for draw in draws:
+        group = bisect_right(ends, draw)
+        nt, _, ids = groups[group]
+        start = ends[group - 1] if group else 0
+        yield nt, int(ids[draw - start])
+
+
 def _process_one_seed(args):
     """
     Worker function: gather neighbors for a single seed node + time,
@@ -165,11 +201,7 @@ def _process_one_seed(args):
     elif 0 < size_th < K_minus_1:
         chosen_neighbors = random.choices(combined_neighbors, k=K_minus_1)
     else:
-        # fallback from GLOBAL_ALL_NODES
-        if K_minus_1 <= len(GLOBAL_ALL_NODES):
-            fallback = random.sample(GLOBAL_ALL_NODES, K_minus_1)
-        else:
-            fallback = random.choices(GLOBAL_ALL_NODES, k=K_minus_1)
+        fallback = _sample_fallback(GLOBAL_ALL_NODES, seed_time, K_minus_1)
         chosen_neighbors = []
         for (ft, fi) in fallback:
             if hasattr(data[ft], "time"):
@@ -218,11 +250,15 @@ def local_nodes_hetero(
     table_input_nodes: tuple,
     table_input_time: torch.Tensor,
     undirected: bool = True,
-    num_workers: int = None
+    num_workers: int = None,
+    *,
+    by_row: bool = False,
 ):
     """
-    Produces a dictionary S[seed_node_type][idx] for each node in `table_input_nodes[1]`.
-    local neighbor sampling up to 2-hop, with fallback if needed, in parallel.
+    Sample up to two hops for each (node, time) pair in parallel.
+
+    With by_row=True, return (tokens, edge_index) pairs in input order, including
+    repeated nodes. The default node-keyed dictionary is for unique seeds.
     """
     global GLOBAL_ADJ, GLOBAL_ALL_NODES
 
@@ -233,15 +269,9 @@ def local_nodes_hetero(
     else:
         adjacency = GLOBAL_ADJ
 
-    # 2) Build fallback list of all nodes ONCE
+    # 2) Reuse the same temporal fallback index across chunks.
     if GLOBAL_ALL_NODES is None:
-        all_nodes_all_types = []
-        for nt in data.node_types:
-            for i in range(data[nt].num_nodes):
-                all_nodes_all_types.append((nt, i))
-        GLOBAL_ALL_NODES = all_nodes_all_types
-    else:
-        all_nodes_all_types = GLOBAL_ALL_NODES
+        GLOBAL_ALL_NODES = _fallback_index(data)
 
     seed_node_type, seed_node_idxs = table_input_nodes
     assert len(seed_node_idxs) == len(table_input_time), "Mismatch in seed_node_idxs vs table_input_time"
@@ -262,9 +292,13 @@ def local_nodes_hetero(
     with Pool(
         processes=num_workers,
         initializer=init_worker_globals,
-        initargs=(adjacency, all_nodes_all_types)  # pass both adjacency and fallback
+        initargs=(adjacency, GLOBAL_ALL_NODES)
     ) as pool:
         results = pool.map(_process_one_seed, tasks)
+
+    if by_row:
+        # Pool.map preserves task order. One node can have multiple seed times.
+        return [(tokens, edges) for _, _, tokens, edges in results]
 
     # 5) Build the final dictionary S
     S = {seed_node_type: {}}
@@ -367,7 +401,7 @@ class RelGTTokens(Dataset):
         path = os.path.join(
             self.precomputed_dir,
             str(self.K),
-            f"{self.split}.h5"
+            f"{self.split}_by_row.h5"
         )
         os.makedirs(os.path.dirname(path), exist_ok=True)
         return path
@@ -421,13 +455,14 @@ class RelGTTokens(Dataset):
                         chunk_times = self.time[start_idx:end_idx]
 
                     # neighbors sampling
-                    S_chunk = local_nodes_hetero(
+                    samples = local_nodes_hetero(
                         data=self.data.to("cpu"),  # or keep on CPU
                         K=self.K,
                         table_input_nodes=(self.node_type, chunk_node_idxs),
                         table_input_time=chunk_times,
                         undirected=self.undirected,
-                        num_workers=self.num_workers
+                        num_workers=self.num_workers,
+                        by_row=True,
                     )
 
                     # arrays to fill
@@ -437,8 +472,7 @@ class RelGTTokens(Dataset):
                     c_times = np.zeros((size_chunk, self.K), dtype=np.float32)
 
                     # fill arrays row-by-row
-                    for i, node_id in enumerate(chunk_node_idxs):
-                        final_nodes, edge_index = S_chunk[self.node_type][int(node_id)]
+                    for i, (final_nodes, edge_index) in enumerate(samples):
                         for j, (t_str, nbr_loc_idx, hop, t_val, c1hops) in enumerate(final_nodes):
                             c_types[i, j] = self.node_type_to_index[t_str]
                             c_indices[i, j] = nbr_loc_idx
@@ -455,7 +489,7 @@ class RelGTTokens(Dataset):
                     pbar.update(size_chunk)
 
                     # cleanup
-                    del S_chunk
+                    del samples
                     gc.collect()
             
             # store adjacency in "edges" + "edges_offsets"
