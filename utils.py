@@ -288,7 +288,8 @@ class RelGTTokens(Dataset):
         num_workers: int = None,
         precompute: bool = True,
         precomputed_dir: str = None,
-        train_stage: str = "finetune"
+        train_stage: str = "finetune",
+        materialize_tfs: bool = True,
     ):
         super().__init__()
         self.data = data
@@ -323,6 +324,7 @@ class RelGTTokens(Dataset):
         self.precomputed_path = self._construct_precomputed_path()
         
         self.train_stage = train_stage
+        self.materialize_tfs = materialize_tfs
 
         if self.precompute:
             if os.path.exists(self.precomputed_path):
@@ -507,11 +509,14 @@ class RelGTTokens(Dataset):
         sample["first_type"] = sample["types"][0].item()
         sample["first_index"] = sample["indices"][0].item()
 
-        sample["tfs"] = [
-            self.data[self.index_to_node_type[t.item()]].tf[i.item()]
-            for t, i in zip(sample["types"], sample["indices"])
-        ]
-        
+        # Standalone samples include individual frames by default. The training
+        # collator gathers the same features in one operation per node type.
+        if self.materialize_tfs:
+            sample["tfs"] = [
+                self.data[self.index_to_node_type[t.item()]].tf[i.item()]
+                for t, i in zip(sample["types"], sample["indices"])
+            ]
+
         # store the "global index" for ordering
         # 'idx' is the local index within this split, but effectively
         # it's a stable ID for the sample's row 
@@ -561,16 +566,9 @@ class RelGTTokens(Dataset):
             local_idxs = neighbor_indices[mask]  # 1D, length = #neighbors-of-this-type
             type_str = self.index_to_node_type[t_id]
 
-            # an offset for each [b, k]
-            # 'torch.nonzero(mask, as_tuple=False)' gives shape [N, 2] with (b, k)
-            offsets_list = []
-            positions_2d = torch.nonzero(mask, as_tuple=False)
-            for (b, k) in positions_2d.tolist():
-                offset = b * K + k   # Flatten (b, k) into one integer
-                offsets_list.append(offset)
-
             grouped_tfs[t_id] = self.data[type_str].tf[local_idxs]
-            grouped_positions[t_id] = offsets_list
+            # Boolean indexing visits each (batch, token) in row-major order.
+            grouped_positions[t_id] = mask.flatten().nonzero(as_tuple=True)[0].tolist()
 
         flat_batch_idx = torch.arange(B).unsqueeze(1).expand(B, K).reshape(-1).tolist()
         flat_nbr_idx = torch.arange(K).repeat(B).tolist()
