@@ -48,6 +48,13 @@ uv pip install kmeans-pytorch torchviz fastcluster opentsne ogb kmedoids relbenc
 
 # Experiments
 
+Precomputation stores one neighborhood per task row. An entity can appear at
+different timestamps, so each row needs its own neighbors and relative times.
+When a seed has no eligible neighbors, random fallback tokens also respect the
+seed timestamp. Timeless nodes remain eligible.
+The first run writes new `<split>_by_row.h5` files. Earlier `<split>.h5` caches
+are left in place and are not reused.
+
 To reproduce our experimental results on the RelBench benchmark:
 
 ```
