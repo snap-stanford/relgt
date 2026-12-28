@@ -149,9 +149,11 @@ data = {
         precompute=args.precompute,
         precomputed_dir=f"{args.cache_dir}/precomputed/{args.dataset}/{args.task}",
         num_workers=args.num_workers,
-        train_stage=args.train_stage)
-        for split in ["train", "val", "test"]
-    }
+        train_stage=args.train_stage,
+        materialize_tfs=False,
+    )
+    for split in ["train", "val", "test"]
+}
 
 ############################
 # 4. Create DataLoaders (with a DistributedSampler for training)
